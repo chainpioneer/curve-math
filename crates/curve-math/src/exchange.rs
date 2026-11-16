@@ -179,12 +179,12 @@ impl TwoCryptoV1State {
         }
 
         let d_current = self.d;
-        let dy_internal = xp[j]
-            - twocrypto_v1::newton_y_2(
-                a_gamma[0], a_gamma[1], xp, d_current, j, self.eth_variant,
-            )?;
-        xp[j] = xp[j] - dy_internal;
-        let dy_internal = dy_internal - U256::from(1u64);
+        let new_y = twocrypto_v1::newton_y_2(
+            a_gamma[0], a_gamma[1], xp, d_current, j, self.eth_variant,
+        )?;
+        // Dust swaps can round y above the old balance; never wrap into a huge payout.
+        let dy_internal = xp[j].checked_sub(new_y)?.checked_sub(U256::from(1u64))?;
+        xp[j] = new_y;
 
         let mut dy = if j > 0 {
             dy_internal * PRECISION / price_scale
