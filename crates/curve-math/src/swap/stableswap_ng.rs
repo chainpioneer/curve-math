@@ -31,8 +31,24 @@ pub fn get_amount_out(
         .collect();
 
     let d = get_d(&xp, amp)?;
-    let x_new = xp[i] + dx * rates[i] / precision;
-    let y_new = get_y(i, j, x_new, &xp, d, amp)?;
+    quote(&xp, rates, d, amp, fee, offpeg_fee_multiplier, i, j, dx)
+}
+
+// The invariant is unchanged throughout an inverse search.
+fn quote(
+    xp: &[U256],
+    rates: &[U256],
+    d: U256,
+    amp: U256,
+    fee: U256,
+    offpeg_fee_multiplier: U256,
+    i: usize,
+    j: usize,
+    dx: U256,
+) -> Option<U256> {
+    let precision = PRECISION;
+    let x_new = xp[i].checked_add(dx.checked_mul(rates[i])? / precision)?;
+    let y_new = get_y(i, j, x_new, xp, d, amp)?;
 
     if xp[j] <= y_new {
         return None;
@@ -108,6 +124,9 @@ pub fn get_amount_out_with_admin_fee(
     Some((result, dy_admin_fee))
 }
 
+/// Return an input verified against the forward swap, or None if the
+/// requested output cannot be covered within the bounded search.
+/// As with get_dx, this does not promise the smallest possible input.
 pub fn get_amount_in(
     balances: &[U256],
     rates: &[U256],
@@ -118,21 +137,131 @@ pub fn get_amount_in(
     j: usize,
     desired_output: U256,
 ) -> Option<U256> {
-    if desired_output.is_zero() {
+    if desired_output.is_zero()
+        || desired_output >= *balances.get(j)?
+        || i == j
+        || i >= balances.len()
+        || balances.len() != rates.len()
+        || rates.iter().any(|r| r.is_zero())
+        || fee >= FEE_DENOMINATOR
+    {
         return None;
     }
-    let precision = U256::from(PRECISION);
-    let fee_denom = U256::from(FEE_DENOMINATOR);
-    let two = U256::from(2u64);
-    let one = U256::from(1u64);
-
     let xp: Vec<U256> = balances
         .iter()
-        .zip(rates.iter())
-        .map(|(b, r)| *b * *r / precision)
-        .collect();
+        .zip(rates)
+        .map(|(b, r)| Some(b.checked_mul(*r)? / PRECISION))
+        .collect::<Option<_>>()?;
     let d = get_d(&xp, amp)?;
+    let forward = |dx| quote(&xp, rates, d, amp, fee, offpeg_fee_multiplier, i, j, dx);
 
+    // Keep already executable quotes byte-for-byte, including pools with
+    // different decimal scales. Only recover a missing inverse.
+    if let Some(dx) = previous_inverse(
+        &xp,
+        rates,
+        d,
+        amp,
+        fee,
+        offpeg_fee_multiplier,
+        i,
+        j,
+        desired_output,
+        forward,
+    ) {
+        return Some(dx);
+    }
+
+    let one = U256::from(1u64);
+    let two = U256::from(2u64);
+    // Minimum net amount in normalized units before output truncation.
+    let net = desired_output.checked_mul(rates[j])?.div_ceil(PRECISION);
+    let mut f = dynamic_fee(xp[i], xp[j], fee, offpeg_fee_multiplier);
+    let mut dx = net.checked_mul(PRECISION)?.div_ceil(rates[i]).max(one);
+    // A lower bound on fees also gives a hard ceiling on reachable output.
+    let gross = |f| {
+        (net - one)
+            .checked_mul(FEE_DENOMINATOR)?
+            .checked_div(FEE_DENOMINATOR.checked_sub(f)?)?
+            .checked_add(one)
+    };
+    if gross(fee)? >= xp[j] {
+        return None;
+    }
+    for _ in 0..16 {
+        // raw - floor(raw * f / F) >= net iff raw > (net-1)*F/(F-f).
+        // In exchange raw = xp[j] - y - 1, so invert at the exclusive y bound.
+        let Some(y) = xp[j].checked_sub(gross(f)?) else {
+            break;
+        };
+        if y.is_zero() {
+            break;
+        }
+        let Some(x) = get_y(j, i, y, &xp, d, amp) else {
+            break;
+        };
+        dx = x
+            .saturating_sub(xp[i])
+            .checked_add(one)?
+            .checked_mul(PRECISION)?
+            .div_ceil(rates[i]);
+        let next = dynamic_fee(
+            xp[i].checked_add(x)? / two,
+            xp[j].checked_add(y)? / two,
+            fee,
+            offpeg_fee_multiplier,
+        );
+        if next == f {
+            break;
+        }
+        f = next;
+    }
+
+    // Integer inversion and fee boundaries can still miss a wei. Never
+    // return an input unless the executable forward calculation covers dy.
+    let got = forward(dx).unwrap_or_default();
+    if got >= desired_output {
+        return Some(dx);
+    }
+    let covers = |v| forward(v).is_some_and(|got| got >= desired_output);
+    let mut lo = dx;
+    let short = desired_output - got;
+    let mut step = short.checked_mul(rates[j])?.div_ceil(rates[i]).max(one);
+    for _ in 0..32 {
+        dx = lo.checked_add(step)?;
+        if covers(dx) {
+            while dx - lo > one {
+                let mid = lo + (dx - lo) / two;
+                if covers(mid) {
+                    dx = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return Some(dx);
+        }
+        lo = dx;
+        step = step.checked_mul(two)?;
+    }
+    None
+}
+
+fn previous_inverse(
+    xp: &[U256],
+    rates: &[U256],
+    d: U256,
+    amp: U256,
+    fee: U256,
+    offpeg_fee_multiplier: U256,
+    i: usize,
+    j: usize,
+    desired_output: U256,
+    forward: impl Fn(U256) -> Option<U256>,
+) -> Option<U256> {
+    let precision = PRECISION;
+    let fee_denom = FEE_DENOMINATOR;
+    let two = U256::from(2u64);
+    let one = U256::from(1u64);
     // On-chain exchange() does:
     //   dy_raw = xp[j] - get_y(xp_with_dx) - 1
     //   fee_amount = dynamic_fee((xp[i]+x_new)/2, (xp[j]+y_new)/2, ...) * dy_raw / FEE_DENOM
@@ -141,21 +270,20 @@ pub fn get_amount_in(
     // We want dx such that dy = desired_output.
     // Strategy: compute dy_raw from desired_output by inverting the fee,
     // then find x_new via get_y, then derive dx.
-    // Two passes to converge the dynamic fee exactly.
+    // Two passes estimate the dynamic fee. Verify the result before returning.
 
     let dy_target_norm = desired_output * rates[j] / precision;
 
     // Pass 1: estimate fee from pre-swap xp
     let fee_est = dynamic_fee(xp[i], xp[j], fee, offpeg_fee_multiplier);
-    let dy_raw_est = (dy_target_norm * fee_denom + fee_denom - fee_est - one)
-        / (fee_denom - fee_est)
-        + one; // +1 for the -1 offset in dy_raw = xp[j] - y - 1
+    let dy_raw_est =
+        (dy_target_norm * fee_denom + fee_denom - fee_est - one) / (fee_denom - fee_est) + one; // +1 for the -1 offset in dy_raw = xp[j] - y - 1
 
     if xp[j] <= dy_raw_est {
         return None;
     }
     let y_new_est = xp[j] - dy_raw_est;
-    let x_new_est = get_y(j, i, y_new_est, &xp, d, amp)?;
+    let x_new_est = get_y(j, i, y_new_est, xp, d, amp)?;
 
     // Pass 2: recompute with actual dynamic fee from avg xp
     let fee_actual = dynamic_fee(
@@ -172,31 +300,26 @@ pub fn get_amount_in(
         return None;
     }
     let y_new = xp[j] - dy_raw;
-    let x_new = get_y(j, i, y_new, &xp, d, amp)?;
+    let x_new = get_y(j, i, y_new, xp, d, amp)?;
 
     if x_new <= xp[i] {
         return None;
     }
 
     // dx in native units, round up to guarantee overshoot
-    let dx = (x_new - xp[i]) * precision / rates[i] + one;
+    let dx = ((x_new - xp[i]).checked_mul(precision)? / rates[i]).checked_add(one)?;
 
-    // Verify: get_amount_out(dx) must produce >= desired_output.
-    // The two-pass fee estimation can undershoot when offpeg_fee_multiplier
-    // is large, because the dynamic fee depends on the mid-swap xp which
-    // shifts between passes. Binary-search the remainder if needed.
+    // Keep the historical correction sequence to avoid changing successful
+    // buy orders. When it stalls, solve for the fee in normalized units.
     let mut dx = dx;
-    for iteration in 0..8 {
-        let dy_got = get_amount_out(balances, rates, amp, fee, offpeg_fee_multiplier, i, j, dx)
-            .unwrap_or(U256::ZERO);
-        // Debug: uncomment to trace convergence
-        // eprintln!("[get_amount_in] iter={iteration} dx={dx} dy_got={dy_got} desired={desired_output}");
-        if dy_got >= desired_output {
+    for _ in 0..8 {
+        let got = forward(dx).unwrap_or_default();
+        if got >= desired_output {
             return Some(dx);
         }
-        let deficit_norm = (desired_output - dy_got) * rates[i] / precision;
-        let bump = std::cmp::max(deficit_norm * precision / rates[i] + one, one);
-        dx = dx + bump;
+        let deficit_norm = (desired_output - got).checked_mul(rates[i])? / precision;
+        let bump = deficit_norm.checked_mul(precision)? / rates[i] + one;
+        dx = dx.checked_add(bump)?;
     }
     None
 }
@@ -250,6 +373,83 @@ mod tests {
     use crate::core::stableswap_ng::A_PRECISION;
 
     const RATE_18: u128 = 1_000_000_000_000_000_000;
+
+    #[test]
+    fn inverse_at_execution_rate_and_legacy_rounding() {
+        // Ethereum block 26650278. The historical adjustment stalls for
+        // USDS/stUSDS. For LUSD/BOLD reducing the old input by 1 wei fails.
+        for (balances, rates, amp, fee, m, i, want, expected) in [
+            (
+                [833190434444873951344158u128, 469651770414854354951841u128],
+                [RATE_18, 1112860068826948831],
+                50000u64,
+                10000000u64,
+                50000000000u64,
+                0,
+                89628421437925535364604u128,
+                100000000000000000000000u128,
+            ),
+            (
+                [179266071743416173560297, 388014600990426369231036],
+                [RATE_18; 2],
+                10000,
+                4000000,
+                20000000000,
+                1,
+                12907157165525964496341,
+                13052026628526898340397,
+            ),
+        ] {
+            let b = balances.map(U256::from);
+            let r = rates.map(U256::from);
+            let (a, f, m) = (U256::from(amp), U256::from(fee), U256::from(m));
+            let dy = U256::from(want);
+            let dx = get_amount_in(&b, &r, a, f, m, i, 1 - i, dy).unwrap();
+            assert_eq!(dx, U256::from(expected));
+            assert_eq!(get_amount_out(&b, &r, a, f, m, i, 1 - i, dx), Some(dy));
+            assert!(get_amount_out(&b, &r, a, f, m, i, 1 - i, dx - U256::from(1)).unwrap() < dy);
+            assert!(get_amount_in(&b, &r, a, f, m, i, 1 - i, b[1 - i]).is_none());
+        }
+    }
+
+    #[test]
+    fn different_decimals_and_three_coins_cover_the_requested_output() {
+        for (b, r, a, f, m) in [
+            (
+                vec![675220505174248026596u128, 84341042],
+                vec![RATE_18, 10u128.pow(30)],
+                10000u64,
+                1000000u64,
+                100000000000u64,
+            ),
+            (
+                vec![1539674405, 1735694757, 1350410110],
+                vec![10u128.pow(28); 3],
+                10000,
+                4000000,
+                125000000000,
+            ),
+        ] {
+            let b: Vec<_> = b.into_iter().map(U256::from).collect();
+            let r: Vec<_> = r.into_iter().map(U256::from).collect();
+            let (a, f, m) = (U256::from(a), U256::from(f), U256::from(m));
+            for i in 0..b.len() {
+                for j in 0..b.len() {
+                    if i == j {
+                        continue;
+                    }
+                    for dy in [
+                        U256::from(1),
+                        b[j] / U256::from(100),
+                        b[j] * U256::from(9) / U256::from(10),
+                    ] {
+                        let dx = get_amount_in(&b, &r, a, f, m, i, j, dy).unwrap();
+                        assert!(get_amount_out(&b, &r, a, f, m, i, j, dx).unwrap() >= dy);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn basic_swap() {
